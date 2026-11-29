@@ -310,6 +310,7 @@ struct Overlay {
   ImGuiContext *ctx = nullptr;
   SDL_Window *window = nullptr;
   int *linear = nullptr;
+  int *skip_launcher = nullptr;
   bool open = false;
   bool dirty = false;
   std::string path;
@@ -366,7 +367,8 @@ extern "C" void smrpg_shader_ui_launcher_settings(void *, const char *shader_pat
   if (draw_params(&g_launcher_info)) smrpg_shader_settings_save();
 }
 
-extern "C" bool SmrpgOverlay_Init(SDL_Window *window, void *gl_context, int *linear) {
+extern "C" bool SmrpgOverlay_Init(SDL_Window *window, void *gl_context, int *linear,
+                                  int *skip_launcher) {
   IMGUI_CHECKVERSION();
   ImGuiContext *previous = ImGui::GetCurrentContext();
   g_overlay.ctx = ImGui::CreateContext();
@@ -412,6 +414,7 @@ extern "C" bool SmrpgOverlay_Init(SDL_Window *window, void *gl_context, int *lin
   }
   g_overlay.window = window;
   g_overlay.linear = linear;
+  g_overlay.skip_launcher = skip_launcher;
   g_overlay.path = smrpg_shader_selected();
   smrpg_shader_info_load(&g_overlay.info, g_overlay.path.c_str());
   return true;
@@ -512,6 +515,14 @@ extern "C" void SmrpgOverlay_Render(void *) {
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
         ImGui::SetTooltip("Smooths the picture without a shader, and the final pass "
                           "of presets that do not choose a filter.");
+    }
+    if (g_overlay.skip_launcher) {
+      bool skip = *g_overlay.skip_launcher != 0;
+      ImGui::SameLine(0, ImGui::GetFontSize() * 2);
+      if (ImGui::Checkbox("Skip launcher on start", &skip)) *g_overlay.skip_launcher = skip;
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Boot straight into the game next time. Untick to get the "
+                          "launcher back (or start with --launcher).");
     }
     if (!g_overlay.load_error.empty())
       ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", g_overlay.load_error.c_str());

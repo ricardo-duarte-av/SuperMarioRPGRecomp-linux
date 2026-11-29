@@ -103,6 +103,11 @@ System shortcuts:
 | Shader menu               | Tab (or the controller's Guide button) |
 | Quit                      | Escape (closes the shader menu first) |
 
+Launcher settings (window scale, fullscreen, audio, Skip launcher, ...) are
+saved to `settings.ini` beside the game. With **Skip launcher** on, start
+the game with `--launcher` (or untick it in the Tab menu) to get the
+launcher back.
+
 ## Shaders
 
 The launcher's Display settings have a **Shader** dropdown (with search) and a

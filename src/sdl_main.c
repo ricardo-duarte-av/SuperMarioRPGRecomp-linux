@@ -1,5 +1,6 @@
 #include "smrpg_runtime.h"
 #include "smrpg_renderer.h"
+#include "smrpg_settings.h"
 #include "smrpg_shader.h"
 #include "smrpg_shader_ui.h"
 #include "smrpg_video.h"
@@ -10,6 +11,7 @@
 #include "host_report.h"
 #include "host_paths.h"
 #include "keybinds.h"
+#include "launcher_cache.h"
 #include "launcher_profile.h"
 #include "mod_runtime.h"
 #include "recomp_launcher.h"
@@ -311,15 +313,23 @@ static int verify_rom(const uint8_t *rom, size_t size) {
   return memcmp(actual, kSmrpgSha256, sizeof(actual)) == 0;
 }
 
+/* rom.cfg as the launcher writes it (GameInfo.rom_cache_path, relative to
+ * the working directory): the ROM path on the first line. */
+static int read_cwd_rom_cache(char *out, size_t size) {
+  FILE *f = fopen("rom.cfg", "r");
+  if (!f) return 0;
+  char *got = fgets(out, (int)size, f);
+  fclose(f);
+  if (!got) return 0;
+  size_t len = strlen(out);
+  while (len && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = 0;
+  return len != 0;
+}
+
 static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
-                       RecompLauncherCSettings *settings) {
-  memset(settings, 0, sizeof(*settings));
-  settings->window_scale = 3;
-  settings->enable_audio = 1;
-  settings->audio_freq = 32040;
-  settings->volume = 100;
-  settings->player_src[0] = 1;
-  settings->deadzone[0] = 25;
+                       RecompLauncherCSettings *settings, int force_launcher) {
+  /* settings.ini: what the launcher saved last time (defaults otherwise). */
+  smrpg_settings_load(settings);
   /* The selected preset lives in shaders.ini; the launcher edits a copy. */
   snprintf(settings->shader_path, sizeof(settings->shader_path), "%s",
            smrpg_shader_selected());
@@ -327,6 +337,23 @@ static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
   if (argc > 1) {
     snprintf(path, path_size, "%s", argv[1]);
     return 1;
+  }
+
+  /* Skip launcher: boot the ROM the launcher last played. --launcher, or a
+   * missing ROM, brings the launcher back. */
+  if (settings->skip_launcher && !force_launcher) {
+    char cached[1024] = {0};
+    if (!read_cwd_rom_cache(cached, sizeof(cached)) &&
+        !snesrecomp_rom_cache_read(cached, sizeof(cached)))
+      snprintf(cached, sizeof(cached), "%s", "smrpg.sfc");
+    FILE *probe = fopen(cached, "rb");
+    if (probe) {
+      fclose(probe);
+      snprintf(path, path_size, "%s", cached);
+      fprintf(stderr, "[smrpg] Skipping the launcher (start with --launcher "
+                      "to open it)\n");
+      return 1;
+    }
   }
 
   RecompLauncherCGameInfo game;
@@ -372,6 +399,7 @@ static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
   /* Play and Quit both hand back the edited settings. */
   smrpg_shader_select(settings->shader_path);
   smrpg_shader_settings_save();
+  smrpg_settings_save(settings);
   if (action == 1) return 0;
   if (action == 0 && path[0]) return 1;
   if (initial_rom[0]) {
@@ -460,12 +488,20 @@ static uint32_t controller_input(SDL_GameController *pad) {
   return input;
 }
 
+static int g_audio_volume = 100; /* launcher Volume, 0..100 */
+
 static void fill_audio(Uint8 *stream, int len) {
   if (!g_snes || len < 4) {
     SDL_memset(stream, 0, (size_t)len);
     return;
   }
   RtlRenderAudio((int16_t *)stream, len / 4, 2);
+  if (g_audio_volume < 100) {
+    int16_t *samples = (int16_t *)stream;
+    const int gain = g_audio_volume < 0 ? 0 : g_audio_volume;
+    for (int i = 0; i < len / 2; i++)
+      samples[i] = (int16_t)(samples[i] * gain / 100);
+  }
 }
 
 #if SNESRECOMP_SDL3
@@ -668,7 +704,8 @@ int main(int argc, char **argv) {
   argv = rom_argv;
   argc = host_args.rom ? 2 : 1;
   int resolve_result =
-      resolve_rom(argc, argv, rom_path, sizeof(rom_path), &launcher_settings);
+      resolve_rom(argc, argv, rom_path, sizeof(rom_path), &launcher_settings,
+                  host_args.force_launcher);
   if (resolve_result <= 0) return resolve_result == 0 ? 0 : 2;
   size_t rom_size = 0;
   uint8_t *rom = read_rom(rom_path, &rom_size);
@@ -747,18 +784,20 @@ int main(int argc, char **argv) {
   const char *video_env = getenv("SMRPG_VIDEO");
   int want_gl = !(video_env && !strcmp(video_env, "sdl"));
   if (want_gl) SmrpgVideo_PrepareAttributes();
+  /* Window scale N: a 4:3 window N times 256x192 (16:9 320x180 for the
+   * widescreen renderer); 3 is the historical 768x576. */
+  int window_scale = launcher_settings.window_scale;
+  if (window_scale < 1) window_scale = 3;
+  if (window_scale > 8) window_scale = 8;
+  const int window_w = (launcher_settings.adaptive_view ? 320 : 256) * window_scale;
+  const int window_h = (launcher_settings.adaptive_view ? 180 : 192) * window_scale;
   SDL_Window *window = snesrecomp_sdl_create_window(
-      kWindowTitle,
-      launcher_settings.adaptive_view ? 960 : 768,
-      launcher_settings.adaptive_view ? 540 : 576,
+      kWindowTitle, window_w, window_h,
       SDL_WINDOW_RESIZABLE | kHighDpiFlag | (want_gl ? SDL_WINDOW_OPENGL : 0));
   if (!window && want_gl) {
     want_gl = 0;
     window = snesrecomp_sdl_create_window(
-        kWindowTitle,
-        launcher_settings.adaptive_view ? 960 : 768,
-        launcher_settings.adaptive_view ? 540 : 576,
-        SDL_WINDOW_RESIZABLE | kHighDpiFlag);
+        kWindowTitle, window_w, window_h, SDL_WINDOW_RESIZABLE | kHighDpiFlag);
   }
   if (!window) Die("Unable to create the game window");
   if (launcher_settings.fullscreen)
@@ -770,7 +809,8 @@ int main(int argc, char **argv) {
     if (smrpg_shader_selected()[0])
       SmrpgVideo_LoadShader(smrpg_shader_selected());
     if (!SmrpgOverlay_Init(window, SmrpgVideo_Context(),
-                           &launcher_settings.linear_filter))
+                           &launcher_settings.linear_filter,
+                           &launcher_settings.skip_launcher))
       fprintf(stderr, "[smrpg] In-game shader menu unavailable\n");
     else
       fprintf(stderr, "[smrpg] Press Tab in game for the shader menu\n");
@@ -798,10 +838,13 @@ int main(int argc, char **argv) {
   SmrpgBeginDrawing(pixels, kFrameWidth * kBytesPerPixel);
 
   SDL_AudioSpec wanted = {0};
-  wanted.freq = 32040;
-  /* Native rate, so the conversion is a no-op — but state it rather than
-   * leaning on the consumer's default. */
-  RtlSetAudioOutputRate(32040);
+  /* The launcher's sample rate; 32040 Hz is the S-DSP's native rate (no
+   * resampling). */
+  int audio_freq = launcher_settings.audio_freq;
+  if (audio_freq < 8000 || audio_freq > 192000) audio_freq = 32040;
+  wanted.freq = audio_freq;
+  RtlSetAudioOutputRate(audio_freq);
+  g_audio_volume = launcher_settings.volume;
   wanted.format = AUDIO_S16SYS;
   wanted.channels = 2;
   SDL_AudioDeviceID audio = 0;
@@ -1008,6 +1051,8 @@ int main(int argc, char **argv) {
   if (pad) SDL_GameControllerClose(pad);
   SmrpgOverlay_Shutdown();
   SmrpgVideo_Shutdown();
+  /* Keeps edits made in the Tab menu (filtering, skip launcher). */
+  smrpg_settings_save(&launcher_settings);
   if (texture) SDL_DestroyTexture(texture);
   if (renderer) SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);

@@ -71,6 +71,7 @@ add_executable(SuperMarioRPGSNESRecomp
     src/sdl_main.c
     src/smrpg_runtime.c
     src/smrpg_renderer.c
+    src/smrpg_settings.c
     src/smrpg_shader.c
     src/smrpg_shader_ui.cpp
     src/smrpg_video.c

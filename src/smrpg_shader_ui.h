@@ -15,9 +15,10 @@ extern "C" {
  * own ImGui frame. */
 void smrpg_shader_ui_launcher_settings(void *ctx, const char *shader_path);
 
-/* In-game overlay. linear_filter is the host's bilinear setting (read and
- * written by the menu). */
-bool SmrpgOverlay_Init(SDL_Window *window, void *gl_context, int *linear_filter);
+/* In-game overlay. linear_filter and skip_launcher are the host's launcher
+ * settings, read and written by the menu (either may be NULL). */
+bool SmrpgOverlay_Init(SDL_Window *window, void *gl_context, int *linear_filter,
+                       int *skip_launcher);
 void SmrpgOverlay_Shutdown(void);
 bool SmrpgOverlay_IsOpen(void);
 void SmrpgOverlay_SetOpen(bool open);
