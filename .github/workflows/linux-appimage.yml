@@ -1,0 +1,122 @@
+name: Linux AppImage
+
+# Builds the AppImage on every push and publishes it as a GitHub release.
+#
+# The ROM is needed at BUILD time only (the game's C code is generated from
+# it). It is never committed and never packaged; the AppImage asks the user for
+# their own ROM at runtime. Provide it to CI with ONE of these repo secrets
+# (a 4 MB ROM is too big to store in a secret directly; the limit is 48 KB):
+#   SMRPG_ROM_URL         direct download URL of smrpg.sfc (private location)
+#   SMRPG_ROM_PASSPHRASE  passphrase for a committed `gpg --symmetric`
+#                         encrypted smrpg.sfc.gpg
+# The ROM's SHA-256 is verified by tools/regen.sh before use.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Compute version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF#refs/tags/v}"
+          else
+            v="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0.0)"
+            v="${v:-0.0.0}-${GITHUB_REF_NAME//\//-}.${GITHUB_RUN_NUMBER}-g$(git rev-parse --short HEAD)"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version: $v"
+
+      - name: Fetch ROM (build input only)
+        env:
+          SMRPG_ROM_URL: ${{ secrets.SMRPG_ROM_URL }}
+          SMRPG_ROM_PASSPHRASE: ${{ secrets.SMRPG_ROM_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SMRPG_ROM_URL:-}" ]; then
+            curl -fsSL --retry 3 "$SMRPG_ROM_URL" -o smrpg.sfc
+          elif [ -n "${SMRPG_ROM_PASSPHRASE:-}" ] && [ -f smrpg.sfc.gpg ]; then
+            gpg --quiet --batch --yes --pinentry-mode loopback \
+              --passphrase "$SMRPG_ROM_PASSPHRASE" -o smrpg.sfc -d smrpg.sfc.gpg
+          else
+            echo "::error::No ROM source configured. Set the SMRPG_ROM_URL secret (or SMRPG_ROM_PASSPHRASE + smrpg.sfc.gpg)."
+            exit 1
+          fi
+          expected="$(sed -n 's/^expected_sha256 = //p' rom_identity.txt)"
+          actual="$(sha256sum smrpg.sfc | cut -d' ' -f1)"
+          [ "$actual" = "$expected" ] || { echo "::error::ROM SHA-256 mismatch ($actual)"; exit 1; }
+          echo "ROM verified."
+
+      - name: Cache Rust toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/bin
+            ~/.cargo/registry
+            snesrecomp/recompiler-rs/target
+          key: ${{ runner.os }}-2204-rust-${{ hashFiles('snesrecomp/recompiler-rs/Cargo.lock', 'snesrecomp/recompiler-rs/rust-toolchain.toml') }}
+
+      - name: Build AppImage
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash tools/ci/build-appimage.sh
+
+      - name: Remove ROM from workspace
+        if: always()
+        run: rm -f smrpg.sfc
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SuperMarioRPGSNESRecomp-linux-x86_64
+          path: release-linux/*.AppImage
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          app="$(ls release-linux/*.AppImage)"
+          sha256sum "$app" | sed 's|release-linux/||' > "$app.sha256"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"; flags=(--title "$tag")
+          else
+            # Rolling per-branch pre-release, replaced on every push.
+            tag="linux-${GITHUB_REF_NAME//\//-}-latest"
+            flags=(--prerelease --title "Linux AppImage ($GITHUB_REF_NAME, latest)")
+            gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          fi
+          notes="Linux x86_64 AppImage built from ${GITHUB_SHA::7} (v$VERSION).
+
+          The ROM is **not** included. On first launch pick your own legally dumped
+          US \`smrpg.sfc\` (SHA-256 \`$(sed -n 's/^expected_sha256 = //p' rom_identity.txt)\`),
+          or place it next to the .AppImage. State (rom.cfg, keybinds.ini, saves/)
+          lives next to the .AppImage.
+
+          \`\`\`
+          chmod +x SuperMarioRPGSNESRecomp-linux-*.AppImage
+          ./SuperMarioRPGSNESRecomp-linux-*.AppImage
+          \`\`\`"
+          gh release create "$tag" "$app" "$app.sha256" \
+            --target "$GITHUB_SHA" --notes "$notes" "${flags[@]}"

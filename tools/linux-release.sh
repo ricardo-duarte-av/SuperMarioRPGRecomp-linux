@@ -20,3 +20,8 @@ DEBUG_CMAKE_FLAGS=( -DSNESRECOMP_ENABLE_TRACE=ON )
 
 MOD_CATALOG_DIRS=(.)
 MOD_CATALOG_DIRS=(preloaded/packages)
+
+# SMRPG owns no config.ini (presentation defaults live in the launcher), so the
+# shared layout test checks the seeded mod catalog instead. Needs
+# tools/patches/snesrecomp-layout-test-optional-config.patch on the engine.
+export REQUIRE_CONFIG_INI=0

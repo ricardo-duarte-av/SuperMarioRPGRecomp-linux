@@ -1,0 +1,60 @@
+diff --git a/tools/release/test_appimage_layout.sh b/tools/release/test_appimage_layout.sh
+index c3b83268..cbbc4f37 100644
+--- a/tools/release/test_appimage_layout.sh
++++ b/tools/release/test_appimage_layout.sh
+@@ -58,7 +58,20 @@ state1=$tmp/state1
+ run_apprun "$state1/MegaManX2.AppImage"
+ 
+ # 1. First launch seeded state beside the simulated .AppImage.
+-test -f "$state1/config.ini" || { echo "FAIL: config.ini not seeded beside the AppImage" >&2; exit 1; }
++# Some titles (e.g. Super Mario RPG) own no config.ini; check it only when the
++# build actually writes one.
++has_config=0
++if [ -f "$state1/config.ini" ]; then
++    has_config=1
++elif [ "${REQUIRE_CONFIG_INI:-1}" = 1 ]; then
++    echo "FAIL: config.ini not seeded beside the AppImage" >&2; exit 1
++else
++    # Without a ROM such a title seeds only its mod catalog, so that becomes
++    # the proof that state anchors beside the .AppImage.
++    [ -n "$mod_manifest" ] && test -f "$state1/mods/$mod_manifest" || {
++        echo "FAIL: no state (config.ini or mod catalog) seeded beside the AppImage" >&2; exit 1; }
++    echo "note: this build writes no config.ini; config assertions skipped"
++fi
+ if [ -n "$mod_manifest" ]; then
+     test -f "$state1/mods/$mod_manifest" || {
+         echo "FAIL: release mod catalog not seeded beside the AppImage" >&2; exit 1; }
+@@ -66,20 +79,28 @@ fi
+ 
+ # 2. User state survives a relaunch: an edited config line and a
+ #    user-installed third-party mod package.
+-printf '\n# user-owned marker\nLinearFiltering = 1\n' >> "$state1/config.ini"
+-cfg_before=$(cat "$state1/config.ini")
++if [ "$has_config" = 1 ]; then
++    printf '\n# user-owned marker\nLinearFiltering = 1\n' >> "$state1/config.ini"
++    cfg_before=$(cat "$state1/config.ini")
++fi
+ mkdir -p "$state1/mods/packages/user.thirdparty.example/1.0.0"
+ printf 'user-owned\n' > "$state1/mods/packages/user.thirdparty.example/1.0.0/manifest.toml"
+ run_apprun "$state1/MegaManX2.AppImage"
+-test "$(cat "$state1/config.ini")" = "$cfg_before" || {
+-    echo "FAIL: user config.ini edit clobbered by relaunch" >&2; exit 1; }
++if [ "$has_config" = 1 ]; then
++    test "$(cat "$state1/config.ini")" = "$cfg_before" || {
++        echo "FAIL: user config.ini edit clobbered by relaunch" >&2; exit 1; }
++fi
+ test "$(cat "$state1/mods/packages/user.thirdparty.example/1.0.0/manifest.toml")" = "user-owned" || {
+     echo "FAIL: user-installed mod clobbered by relaunch" >&2; exit 1; }
+ 
+ # 3. Moving the .AppImage re-anchors state beside the new location.
+ state2=$tmp/state2
+ run_apprun "$state2/moved.AppImage"
+-test -f "$state2/config.ini" || { echo "FAIL: moved AppImage did not re-anchor config" >&2; exit 1; }
++if [ "$has_config" = 1 ]; then
++    test -f "$state2/config.ini" || { echo "FAIL: moved AppImage did not re-anchor config" >&2; exit 1; }
++else
++    test -f "$state2/mods/$mod_manifest" || { echo "FAIL: moved AppImage did not re-anchor state" >&2; exit 1; }
++fi
+ 
+ # 3b. A ROM dropped beside the .AppImage seeds rom.cfg rather than being passed
+ #     as argv[1]. Passing it positionally skips the GUI launcher, which strands
