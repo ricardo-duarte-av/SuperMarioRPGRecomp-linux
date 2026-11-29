@@ -1,5 +1,8 @@
 #include "smrpg_runtime.h"
 #include "smrpg_renderer.h"
+#include "smrpg_shader.h"
+#include "smrpg_shader_ui.h"
+#include "smrpg_video.h"
 
 #include "common_rtl.h"
 #include "cpu_trace.h"
@@ -317,6 +320,9 @@ static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
   settings->volume = 100;
   settings->player_src[0] = 1;
   settings->deadzone[0] = 25;
+  /* The selected preset lives in shaders.ini; the launcher edits a copy. */
+  snprintf(settings->shader_path, sizeof(settings->shader_path), "%s",
+           smrpg_shader_selected());
 
   if (argc > 1) {
     snprintf(path, path_size, "%s", argv[1]);
@@ -339,6 +345,8 @@ static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
   game.aspect_experimental = 0;
   game.rom_cache_path = "rom.cfg";
   game.mods = g_mods_ready ? snes_mod_runtime_launcher_provider_c() : NULL;
+  game.has_shader = 1;
+  game.draw_shader_settings = smrpg_shader_ui_launcher_settings;
 
   char initial_rom[1024] = {0};
   char assets_dir[1024] = ".";
@@ -361,6 +369,9 @@ static int resolve_rom(int argc, char **argv, char *path, size_t path_size,
   int action = recomp_launcher_run_window(
       "Super Mario RPG \xE2\x80\x94 Launcher", settings, &game, assets_dir,
       initial_rom, path, path_size);
+  /* Play and Quit both hand back the edited settings. */
+  smrpg_shader_select(settings->shader_path);
+  smrpg_shader_settings_save();
   if (action == 1) return 0;
   if (action == 0 && path[0]) return 1;
   if (initial_rom[0]) {
@@ -593,7 +604,8 @@ static int adaptive_extra_for_size(int drawable_width, int drawable_height) {
   return (SmrpgRendererFitWidth(drawable_width, drawable_height) - 256) / 2;
 }
 
-static int update_adaptive_widescreen(SDL_Renderer *renderer,
+static int update_adaptive_widescreen(SDL_Window *window,
+                                      SDL_Renderer *renderer,
                                       int adaptive_view, uint8_t *pixels) {
   int extra = 0;
   if (adaptive_view) {
@@ -602,7 +614,10 @@ static int update_adaptive_widescreen(SDL_Renderer *renderer,
     /* Must be the TRUE physical output size; the shim routes SDL3 to
      * SDL_GetRenderOutputSize, not the logical-presentation-adjusted
      * "Current" variant that silently pinned Zelda to 4:3. */
-    snesrecomp_sdl_get_render_output_size(renderer, &width, &height);
+    if (renderer)
+      snesrecomp_sdl_get_render_output_size(renderer, &width, &height);
+    else
+      snesrecomp_sdl_get_drawable_size(window, &width, &height);
     extra = adaptive_extra_for_size(width, height);
   }
   if (extra != (SmrpgWidescreenWidth() - 256) / 2) {
@@ -632,6 +647,7 @@ int main(int argc, char **argv) {
   }
   char rom_path[1024] = {0};
   RecompLauncherCSettings launcher_settings;
+  smrpg_shader_settings_load();
   /* The command line is engine-owned; see snesrecomp/runner/src/host_args.h.
    * This host knew no flags at all and read the ROM straight out of argv[1],
    * so `--no-launcher` was taken to BE the ROM path and the game refused to
@@ -725,28 +741,57 @@ int main(int argc, char **argv) {
 #else
   const Uint32 kHighDpiFlag = SDL_WINDOW_ALLOW_HIGHDPI;
 #endif
+  /* OpenGL presents the frame through the selected GLSL preset and draws the
+   * in-game shader menu (Tab). SMRPG_VIDEO=sdl keeps the plain SDL renderer
+   * (no shaders), which is also the fallback when GL 3.3 is unavailable. */
+  const char *video_env = getenv("SMRPG_VIDEO");
+  int want_gl = !(video_env && !strcmp(video_env, "sdl"));
+  if (want_gl) SmrpgVideo_PrepareAttributes();
   SDL_Window *window = snesrecomp_sdl_create_window(
       kWindowTitle,
       launcher_settings.adaptive_view ? 960 : 768,
       launcher_settings.adaptive_view ? 540 : 576,
-      SDL_WINDOW_RESIZABLE | kHighDpiFlag);
+      SDL_WINDOW_RESIZABLE | kHighDpiFlag | (want_gl ? SDL_WINDOW_OPENGL : 0));
+  if (!window && want_gl) {
+    want_gl = 0;
+    window = snesrecomp_sdl_create_window(
+        kWindowTitle,
+        launcher_settings.adaptive_view ? 960 : 768,
+        launcher_settings.adaptive_view ? 540 : 576,
+        SDL_WINDOW_RESIZABLE | kHighDpiFlag);
+  }
   if (!window) Die("Unable to create the game window");
   if (launcher_settings.fullscreen)
     snesrecomp_sdl_set_fullscreen(window, true);
-  SDL_Renderer *renderer = snesrecomp_sdl_create_renderer(window, false, false);
-  if (!renderer) renderer = snesrecomp_sdl_create_renderer(window, true, false);
-  if (!renderer) Die("Unable to create the game renderer");
-  SDL_Texture *texture =
-      SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-                        SDL_TEXTUREACCESS_STREAMING,
-                        kSmrpgRenderWidth, kFrameHeight);
-  if (!texture) Die("Unable to create the game texture");
-  /* Scale quality is per-texture in SDL3 (the SDL2 render hint is gone), and
-   * the SNES framebuffer leaves alpha zero, so it must be marked opaque or
-   * SDL3 blends the whole frame away and presents only the clear color. */
-  snesrecomp_sdl_set_texture_linear(texture,
-                                    launcher_settings.linear_filter != 0);
-  snesrecomp_sdl_set_texture_opaque(texture);
+  int use_gl = want_gl && SmrpgVideo_Init(window);
+  SDL_Renderer *renderer = NULL;
+  SDL_Texture *texture = NULL;
+  if (use_gl) {
+    if (smrpg_shader_selected()[0])
+      SmrpgVideo_LoadShader(smrpg_shader_selected());
+    if (!SmrpgOverlay_Init(window, SmrpgVideo_Context(),
+                           &launcher_settings.linear_filter))
+      fprintf(stderr, "[smrpg] In-game shader menu unavailable\n");
+    else
+      fprintf(stderr, "[smrpg] Press Tab in game for the shader menu\n");
+  } else {
+    if (smrpg_shader_selected()[0])
+      fprintf(stderr, "[smrpg] Shaders need OpenGL 3.3; presenting without %s\n",
+              smrpg_shader_selected());
+    renderer = snesrecomp_sdl_create_renderer(window, false, false);
+    if (!renderer) renderer = snesrecomp_sdl_create_renderer(window, true, false);
+    if (!renderer) Die("Unable to create the game renderer");
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                SDL_TEXTUREACCESS_STREAMING,
+                                kSmrpgRenderWidth, kFrameHeight);
+    if (!texture) Die("Unable to create the game texture");
+    /* Scale quality is per-texture in SDL3 (the SDL2 render hint is gone),
+     * and the SNES framebuffer leaves alpha zero, so it must be marked opaque
+     * or SDL3 blends the whole frame away and presents only the clear color. */
+    snesrecomp_sdl_set_texture_linear(texture,
+                                      launcher_settings.linear_filter != 0);
+    snesrecomp_sdl_set_texture_opaque(texture);
+  }
 
   static uint8_t pixels[kSmrpgRenderWidth * kFrameHeight * kBytesPerPixel];
   SmrpgSetWidescreenExtra(0);
@@ -812,6 +857,32 @@ int main(int argc, char **argv) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_QUIT) running = 0;
+      if (use_gl) {
+        int toggle = 0, close = 0;
+        if (event.type == SDL_KEYDOWN && !event.key.repeat &&
+            !SmrpgOverlay_WantsText()) {
+          const SDL_Keycode key = SNESRECOMP_SDL_EVENT_KEY(event);
+          toggle = key == SDLK_TAB;
+          close = key == SDLK_ESCAPE && SmrpgOverlay_IsOpen();
+        }
+#if SNESRECOMP_SDL3
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+            event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)
+          toggle = 1;
+#else
+        if (event.type == SDL_CONTROLLERBUTTONDOWN &&
+            event.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE)
+          toggle = 1;
+#endif
+        if (toggle || close) {
+          SmrpgOverlay_SetOpen(close ? false : !SmrpgOverlay_IsOpen());
+          snesrecomp_sdl_pause_audio_device(
+              audio, paused || SmrpgOverlay_IsOpen() ||
+                         launcher_settings.enable_audio == 0);
+          continue;
+        }
+        if (SmrpgOverlay_ProcessEvent(&event)) continue;
+      }
       if (event.type == SDL_KEYDOWN && !event.key.repeat) {
         /* The keysym struct was flattened in SDL3; the shim macros pick the
          * right member for each major. */
@@ -829,7 +900,8 @@ int main(int argc, char **argv) {
             break;
           case SDLK_p:
             paused = !paused;
-            snesrecomp_sdl_pause_audio_device(audio, paused != 0);
+            snesrecomp_sdl_pause_audio_device(
+                audio, paused != 0 || launcher_settings.enable_audio == 0);
             break;
           case SDLK_RETURN: {
             if (!(mod & KMOD_ALT)) break;
@@ -857,8 +929,9 @@ int main(int argc, char **argv) {
     debug_server_wait_if_paused();
     int previous_width = logical_width;
     logical_width = update_adaptive_widescreen(
-        renderer, launcher_settings.adaptive_view, pixels);
-    if (!paused) {
+        window, renderer, launcher_settings.adaptive_view, pixels);
+    const int frozen = paused || SmrpgOverlay_IsOpen();
+    if (!frozen) {
       uint32_t input =
           keyboard_input() | controller_input(pad) |
           debug_server_get_controller_inputs() |
@@ -867,15 +940,30 @@ int main(int argc, char **argv) {
       if (g_fail || !SmrpgLastLleResult())
         Die("Super Mario RPG runtime execution failed");
       SmrpgDrawPpuFrame();
-      SDL_Rect update_rect = {0, 0, logical_width, kFrameHeight};
-      SDL_UpdateTexture(texture, &update_rect, pixels,
-                        logical_width * kBytesPerPixel);
+      if (texture) {
+        SDL_Rect update_rect = {0, 0, logical_width, kFrameHeight};
+        SDL_UpdateTexture(texture, &update_rect, pixels,
+                          logical_width * kBytesPerPixel);
+      }
       frames++;
     }
-    if (paused && logical_width != previous_width) {
+    if (frozen && logical_width != previous_width) {
       SmrpgRendererDraw(pixels, logical_width * kBytesPerPixel, logical_width);
-      SDL_Rect update_rect = {0, 0, logical_width, kFrameHeight};
-      SDL_UpdateTexture(texture, &update_rect, pixels, logical_width * kBytesPerPixel);
+      if (texture) {
+        SDL_Rect update_rect = {0, 0, logical_width, kFrameHeight};
+        SDL_UpdateTexture(texture, &update_rect, pixels,
+                          logical_width * kBytesPerPixel);
+      }
+    }
+
+    if (use_gl) {
+      SmrpgVideo_Present(pixels, logical_width, kFrameHeight,
+                         logical_width / 192.0,
+                         launcher_settings.linear_filter != 0,
+                         SmrpgOverlay_Render, NULL);
+      pace_frame(&next_frame_counter, frame_counters);
+      if (auto_close_frames > 0 && frames >= auto_close_frames) running = 0;
+      continue;
     }
 
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -918,8 +1006,10 @@ int main(int argc, char **argv) {
   SDL_CloseAudioDevice(audio);
 #endif
   if (pad) SDL_GameControllerClose(pad);
-  SDL_DestroyTexture(texture);
-  SDL_DestroyRenderer(renderer);
+  SmrpgOverlay_Shutdown();
+  SmrpgVideo_Shutdown();
+  if (texture) SDL_DestroyTexture(texture);
+  if (renderer) SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
   SDL_DestroyMutex(g_audio_mutex);
   g_audio_mutex = NULL;

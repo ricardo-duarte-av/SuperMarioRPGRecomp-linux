@@ -100,7 +100,23 @@ System shortcuts:
 | Load state, slots 1-12    | F1..F12 |
 | Toggle pause              | P |
 | Toggle fullscreen         | Alt+Enter |
-| Quit                      | Escape |
+| Shader menu               | Tab (or the controller's Guide button) |
+| Quit                      | Escape (closes the shader menu first) |
+
+## Shaders
+
+The launcher's Display settings have a **Shader** dropdown (with search) and a
+**Settings** button for the selected preset's parameters. In game, **Tab**
+opens the same picker and parameters with a live preview; the game pauses
+while it is open. Choices are saved to `shaders.ini` beside your saves.
+
+About 500 RetroArch GLSL presets are bundled: CRT-Lottes, CRT-Royale,
+CRT-Hyllian, CRT-Guest, zfast, NTSC/composite, handheld LCD looks, xBR,
+xBRZ, ScaleFX, HQx, sharp-bilinear and more, all from
+[libretro/glsl-shaders](https://github.com/libretro/glsl-shaders), each
+under its own licence. Drop your own `.glsl`/`.glslp` files into
+`assets/shaders` beside the game to add them. Shaders need OpenGL 3.3;
+`SMRPG_VIDEO=sdl` forces the old SDL renderer (no shaders).
 
 ## Reporting crashes
 

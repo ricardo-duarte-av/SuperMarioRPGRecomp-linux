@@ -70,7 +70,11 @@ add_executable(SuperMarioRPGSNESRecomp
     src/mods/smrpg_widescreen_plugin.c
     src/sdl_main.c
     src/smrpg_runtime.c
-    src/smrpg_renderer.c)
+    src/smrpg_renderer.c
+    src/smrpg_shader.c
+    src/smrpg_shader_ui.cpp
+    src/smrpg_video.c
+    "${SNESRECOMP_FRAMEWORK_ROOT}/third_party/gl_core/gl_core_3_1.c")
 
 function(configure_smrpg_target target)
     target_include_directories(${target} PRIVATE
@@ -105,6 +109,34 @@ endif()
 snesrecomp_target_sdl(SuperMarioRPGSNESRecomp)
 recomp_target_launcher_ui(SuperMarioRPGSNESRecomp CONSOLE snes)
 
+# GLSL presets: the OpenGL presenter (src/smrpg_video.c) runs RetroArch-style
+# .glsl/.glslp presets through snesrecomp's shared loader; the launcher's
+# Shader dropdown and the in-game menu (Tab) list everything staged under
+# assets/shaders beside the executable, plus ./assets/shaders for user presets.
+snesrecomp_target_glsl_shader(SuperMarioRPGSNESRecomp)
+target_include_directories(SuperMarioRPGSNESRecomp PRIVATE
+    "${SNESRECOMP_FRAMEWORK_ROOT}/third_party/gl_core")
+snesrecomp_target_shader_presets(SuperMarioRPGSNESRecomp)
+# The curated libretro/glsl-shaders catalogue (CRT-Lottes, CRT-Royale,
+# CRT-Hyllian, NTSC, handheld LCDs, xBR/xBRZ/ScaleFX, ...). Point
+# SMRPG_GLSL_SHADERS_DIR at a checkout of libretro/glsl-shaders; the build
+# ships without it (only the shared presets above) when it is absent.
+# cmake/stage_shaders.cmake lists what is staged and why.
+set(SMRPG_GLSL_SHADERS_DIR "${CMAKE_SOURCE_DIR}/third_party/glsl-shaders"
+    CACHE PATH "libretro/glsl-shaders checkout to bundle (validated at a35069864b4b)")
+if(EXISTS "${SMRPG_GLSL_SHADERS_DIR}/crt/crt-lottes.glslp")
+    add_custom_command(TARGET SuperMarioRPGSNESRecomp POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            "-DSRC=${SMRPG_GLSL_SHADERS_DIR}"
+            "-DDST=$<TARGET_FILE_DIR:SuperMarioRPGSNESRecomp>/assets/shaders"
+            -P "${CMAKE_SOURCE_DIR}/cmake/stage_shaders.cmake"
+        COMMENT "SuperMarioRPGSNESRecomp: staging the libretro shader catalogue"
+        VERBATIM)
+else()
+    message(WARNING "libretro/glsl-shaders not found at ${SMRPG_GLSL_SHADERS_DIR}; "
+                    "only the shared shader presets will be bundled.")
+endif()
+
 snesrecomp_target_mod_catalog(SuperMarioRPGSNESRecomp
     "${CMAKE_CURRENT_SOURCE_DIR}/mods/preloaded")
 
@@ -112,3 +144,19 @@ if(SNESRECOMP_BUILD_VERSION)
     target_compile_definitions(SuperMarioRPGSNESRecomp PRIVATE
         SNESRECOMP_BUILD_VERSION="${SNESRECOMP_BUILD_VERSION}")
 endif()
+
+# Developer tool: vets GLSL presets through the real presenter on this GPU
+# (see tools/shader_check.c). Not part of the default build.
+add_executable(smrpg_shader_check EXCLUDE_FROM_ALL
+    tools/shader_check.c
+    src/smrpg_shader.c
+    src/smrpg_video.c
+    "${SNESRECOMP_RUNNER_ROOT}/src/util.c"
+    "${SNESRECOMP_FRAMEWORK_ROOT}/third_party/gl_core/gl_core_3_1.c")
+target_include_directories(smrpg_shader_check PRIVATE
+    src ${SNESRECOMP_RUNNER_INCLUDE_DIRS}
+    "${SNESRECOMP_FRAMEWORK_ROOT}/third_party/gl_core")
+snesrecomp_target_glsl_shader(smrpg_shader_check)
+snesrecomp_target_sdl(smrpg_shader_check)
+recomp_resolve_gl(SMRPG_SHADER_CHECK_GL)
+target_link_libraries(smrpg_shader_check PRIVATE ${SMRPG_SHADER_CHECK_GL} m)

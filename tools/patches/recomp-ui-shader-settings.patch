@@ -1,0 +1,300 @@
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index fe31eeb..2eb1221 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -92,11 +92,13 @@ static const char* ui_text(const char* en) {
+ }
+ 
+ struct ShaderPresetEntry {
+-    std::string label;
+-    std::string path;
++    std::string label;      // file name, prettified ("Crt Lottes")
++    std::string category;   // first folder below assets/shaders ("" = top level)
++    std::string path;       // stable "assets/shaders/<rel>" resource path
+ };
+ 
+ static std::vector<ShaderPresetEntry> g_shader_presets;
++static double g_shader_presets_scanned_at = -1.0;
+ 
+ static bool shader_path_has_supported_ext(const std::filesystem::path& p) {
+     std::string ext = p.extension().string();
+@@ -105,9 +107,38 @@ static bool shader_path_has_supported_ext(const std::filesystem::path& p) {
+     return ext == ".glsl" || ext == ".glslp";
+ }
+ 
+-static std::string shader_label_from_relative_path(std::filesystem::path rel) {
+-    rel.replace_extension();
+-    std::string label = rel.generic_string();
++
++/* Catalogue names are lower-case file names; restore the usual spelling of
++ * the acronyms and scaler names in them ("crt-lottes" -> "CRT Lottes"). */
++static std::string fix_word(const std::string& w) {
++    static const char* const kWords[][2] = {
++        {"crt", "CRT"}, {"ntsc", "NTSC"}, {"pal", "PAL"}, {"vhs", "VHS"},
++        {"lcd", "LCD"}, {"gba", "GBA"}, {"gbc", "GBC"}, {"gb", "GB"},
++        {"dmg", "DMG"}, {"nds", "NDS"}, {"psp", "PSP"}, {"fsr", "FSR"},
++        {"gpu", "GPU"}, {"aa", "AA"}, {"fxaa", "FXAA"}, {"smaa", "SMAA"},
++        {"hqx", "HQx"}, {"xbr", "xBR"}, {"xbrz", "xBRZ"}, {"sabr", "SABR"},
++        {"nedi", "NEDI"}, {"ddt", "DDT"}, {"bvm", "BVM"}, {"pvm", "PVM"},
++        {"rgb", "RGB"}, {"mmj", "MMJ"}, {"sgb", "SGB"}, {"sgba", "SGBA"},
++        {"tv", "TV"}, {"4xbrz", "4xBRZ"}, {"5xbrz", "5xBRZ"}, {"6xbrz", "6xBRZ"},
++    };
++    std::string low = w;
++    std::transform(low.begin(), low.end(), low.begin(),
++                   [](unsigned char c) { return (char)std::tolower(c); });
++    for (const auto& e : kWords)
++        if (low == e[0]) return e[1];
++    return w;
++}
++
++static std::string fix_words(const std::string& s) {
++    std::string out, word;
++    for (char c : s) {
++        if (c == ' ' || c == '/') { out += fix_word(word); out += c; word.clear(); }
++        else word += c;
++    }
++    return out + fix_word(word);
++}
++
++static std::string shader_prettify(std::string label) {
+     for (char& c : label)
+         if (c == '/' || c == '_' || c == '-') c = ' ';
+     bool cap = true;
+@@ -119,23 +150,34 @@ static std::string shader_label_from_relative_path(std::filesystem::path rel) {
+             cap = false;
+         }
+     }
+-    return label;
++    return fix_words(label);
+ }
+ 
++static std::string shader_label_from_relative_path(std::filesystem::path rel) {
++    rel.replace_extension();
++    return shader_prettify(rel.filename().generic_string());
++}
++
++/* Hidden: "_private" / ".dot" folders, and the "shaders/", "resources/" and
++ * "shader-files/" folders the libretro catalogue keeps its per-pass sources
++ * in (each one is reachable through the .glslp presets beside it). */
+ static bool shader_relative_path_is_private(const std::filesystem::path& rel) {
+-    for (const std::filesystem::path& part : rel) {
++    const std::filesystem::path parent = rel.parent_path();
++    for (const std::filesystem::path& part : parent) {
+         std::string s = part.string();
+         if (!s.empty() && (s[0] == '_' || s[0] == '.'))
+             return true;
++        if (s == "shaders" || s == "resources" || s == "shader-files")
++            return true;
+     }
+-    return false;
++    std::string leaf = rel.filename().string();
++    /* stock.glsl: the libretro catalogue's shared pass-through pass. */
++    return leaf.empty() || leaf[0] == '_' || leaf[0] == '.' || rel == "stock.glsl";
+ }
+ 
+-static void refresh_shader_presets() {
+-    g_shader_presets.clear();
+-    const std::filesystem::path root = std::filesystem::path("assets") / "shaders";
++static void scan_shader_root(const std::filesystem::path& root) {
+     std::error_code ec;
+-    if (!std::filesystem::exists(root, ec))
++    if (!std::filesystem::is_directory(root, ec))
+         return;
+     for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+         if (!it->is_regular_file(ec) || !shader_path_has_supported_ext(it->path()))
+@@ -147,13 +189,48 @@ static void refresh_shader_presets() {
+         }
+         if (shader_relative_path_is_private(rel))
+             continue;
++        /* A .glsl that has a same-named .glslp beside it is the same shader. */
++        if (it->path().extension() == ".glsl") {
++            std::filesystem::path preset = it->path();
++            preset.replace_extension(".glslp");
++            if (std::filesystem::exists(preset, ec))
++                continue;
++        }
++        std::string path = "assets/shaders/" + rel.generic_string();
++        bool dup = false;
++        for (const ShaderPresetEntry& e : g_shader_presets)
++            if (e.path == path) { dup = true; break; }
++        if (dup) continue;
++        std::filesystem::path cat = rel.parent_path();
+         g_shader_presets.push_back({
+             shader_label_from_relative_path(rel),
+-            it->path().generic_string()
++            cat.empty() ? std::string() : shader_prettify(cat.generic_string()),
++            path
+         });
+     }
++}
++
++/* Bundled presets live beside the executable (inside the AppImage mount on
++ * Linux); user-added ones in ./assets/shaders. Both are named by the same
++ * stable "assets/shaders/..." path, which the GLSL loader resolves against
++ * the executable first. The walk is cached: this runs every frame. */
++static void refresh_shader_presets(bool force = false) {
++    const double now = ImGui::GetTime();
++    if (!force && g_shader_presets_scanned_at >= 0.0 &&
++        now - g_shader_presets_scanned_at < 3.0)
++        return;
++    g_shader_presets_scanned_at = now;
++    g_shader_presets.clear();
++    scan_shader_root(std::filesystem::path("assets") / "shaders");
++    if (const char* base = SDL_GetBasePath()) {
++        scan_shader_root(std::filesystem::path(base) / "assets" / "shaders");
++#if !SDL_VERSION_ATLEAST(3, 0, 0)
++        SDL_free((void*)base);
++#endif
++    }
+     std::sort(g_shader_presets.begin(), g_shader_presets.end(),
+               [](const ShaderPresetEntry& a, const ShaderPresetEntry& b) {
++                  if (a.category != b.category) return a.category < b.category;
+                   return a.label < b.label;
+               });
+ }
+@@ -3463,31 +3540,62 @@ void draw_shader_row(LauncherModel* m, const LauncherTheme& th, float col_w = 0.
+     if (!m || !m->has_shader) return;
+     row_label("Shader", th, col_w);
+ 
++    const bool has_settings = m->draw_shader_settings != nullptr;
+     const float browse_w = px(78);
+     const float folder_w = px(72);
+     const float clear_w = px(64);
++    const float settings_w = has_settings ? px(84) : 0.0f;
+     const float gap = px(th.spacing_sm);
+-    float combo_w = ImGui::GetContentRegionAvail().x - browse_w - folder_w - clear_w - gap * 3.0f;
++    float combo_w = ImGui::GetContentRegionAvail().x - browse_w - folder_w - clear_w -
++                    settings_w - gap * (has_settings ? 4.0f : 3.0f);
+     if (combo_w < px(120)) combo_w = px(120);
+ 
+     refresh_shader_presets();
+     std::string current_label = m->s.shader_path[0] ? ui_text("Custom") : ui_text("None");
+     for (const ShaderPresetEntry& preset : g_shader_presets) {
+         if (preset.path == m->s.shader_path) {
+-            current_label = preset.label;
++            current_label = preset.category.empty()
++                ? preset.label : preset.category + " / " + preset.label;
+             break;
+         }
+     }
+ 
++    static char filter[64] = "";
+     ImGui::SetNextItemWidth(combo_w);
+-    if (ImGui::BeginCombo("##shader_preset", current_label.c_str())) {
+-        refresh_shader_presets();
+-        if (ImGui::Selectable(ui_text("None"), !m->s.shader_path[0]))
++    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, px(420)));
++    if (ImGui::BeginCombo("##shader_preset", current_label.c_str(), ImGuiComboFlags_HeightLargest)) {
++        if (ImGui::IsWindowAppearing()) {
++            refresh_shader_presets(true);
++            ImGui::SetKeyboardFocusHere();
++        }
++        ImGui::SetNextItemWidth(-FLT_MIN);
++        ImGui::InputTextWithHint("##shader_filter", ui_text("Search shaders..."),
++                                 filter, sizeof(filter));
++        std::string needle = filter;
++        std::transform(needle.begin(), needle.end(), needle.begin(),
++                       [](unsigned char c) { return (char)std::tolower(c); });
++        if (needle.empty() && ImGui::Selectable(ui_text("None"), !m->s.shader_path[0]))
+             launcher_model_clear_shader_path(m);
++        const std::string* category = nullptr;
+         for (const ShaderPresetEntry& preset : g_shader_presets) {
++            if (!needle.empty()) {
++                std::string hay = preset.category + " " + preset.label + " " + preset.path;
++                std::transform(hay.begin(), hay.end(), hay.begin(),
++                               [](unsigned char c) { return (char)std::tolower(c); });
++                if (hay.find(needle) == std::string::npos) continue;
++            }
++            if (!category || *category != preset.category) {
++                category = &preset.category;
++                ImGui::SeparatorText(preset.category.empty() ? ui_text("General")
++                                                             : preset.category.c_str());
++            }
+             bool selected = preset.path == m->s.shader_path;
++            ImGui::PushID(preset.path.c_str());
+             if (ImGui::Selectable(preset.label.c_str(), selected))
+                 launcher_model_set_shader_path(m, preset.path.c_str());
++            ImGui::PopID();
++            if (selected && ImGui::IsWindowAppearing())
++                ImGui::SetScrollHereY();
+             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                 ImGui::SetTooltip("%s", preset.path.c_str());
+         }
+@@ -3498,6 +3606,32 @@ void draw_shader_row(LauncherModel* m, const LauncherTheme& th, float col_w = 0.
+     if (m->s.shader_path[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+         ImGui::SetTooltip("%s", m->s.shader_path);
+ 
++    if (has_settings) {
++        ImGui::SameLine(0, gap);
++        ImGui::BeginDisabled(!m->s.shader_path[0]);
++        if (ImGui::Button(ui_text("Settings"), ImVec2(settings_w, px(30))))
++            ImGui::OpenPopup("Shader settings");
++        ImGui::EndDisabled();
++        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
++            ImGui::SetTooltip("%s", ui_text("Adjust the selected shader's parameters."));
++        const ImVec2 vp = ImGui::GetMainViewport()->Size;
++        ImGui::SetNextWindowSize(ImVec2(vp.x * 0.7f, vp.y * 0.8f), ImGuiCond_Appearing);
++        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
++                                ImVec2(0.5f, 0.5f));
++        bool open = true;
++        if (ImGui::BeginPopupModal("Shader settings", &open)) {
++            const float footer = ImGui::GetFrameHeightWithSpacing() + px(8);
++            ImGui::BeginChild("##shader_settings_body", ImVec2(0, -footer));
++            m->draw_shader_settings(m->shader_settings_ctx, m->s.shader_path);
++            ImGui::EndChild();
++            ImGui::Separator();
++            if (ImGui::Button(ui_text("Close"), ImVec2(px(96), 0)) ||
++                ImGui::IsKeyPressed(ImGuiKey_Escape, false))
++                ImGui::CloseCurrentPopup();
++            ImGui::EndPopup();
++        }
++    }
++
+     ImGui::SameLine(0, gap);
+     static const char* kShaderPatterns[] = { "*.glsl", "*.glslp" };
+     if (ImGui::Button(ui_text("Browse"), ImVec2(browse_w, px(30)))) {
+diff --git a/src/common/launcher_model.c b/src/common/launcher_model.c
+index c185261..1684296 100644
+--- a/src/common/launcher_model.c
++++ b/src/common/launcher_model.c
+@@ -526,6 +526,8 @@ void launcher_model_init(LauncherModel* m,
+         m->has_frame_blend      = game->has_frame_blend != 0;
+         m->has_run_ahead        = game->has_run_ahead != 0;
+         m->has_shader           = game->has_shader != 0;
++        m->draw_shader_settings = game->draw_shader_settings;
++        m->shader_settings_ctx  = game->shader_settings_ctx;
+         m->netplay_supported    = game->netplay_supported != 0 && game->netplay != NULL;
+         m->netplay              = game->netplay;
+         m->rom_patch_supported  = game->rom_patch_supported != 0;
+diff --git a/src/common/launcher_model.h b/src/common/launcher_model.h
+index bb6fd12..1b6d2b6 100644
+--- a/src/common/launcher_model.h
++++ b/src/common/launcher_model.h
+@@ -321,6 +321,8 @@ typedef struct {
+     bool has_frame_blend;
+     bool has_run_ahead;
+     bool has_shader;
++    void (*draw_shader_settings)(void* ctx, const char* shader_path);
++    void* shader_settings_ctx;
+     bool netplay_supported;
+     /* Host opted into first-run wizard + Generate & rebuild (GameInfo). */
+     bool setup_wizard_supported;
+diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
+index 18e1ba0..a7d11e3 100644
+--- a/src/recomp_launcher.h
++++ b/src/recomp_launcher.h
+@@ -1955,6 +1955,14 @@ typedef struct RecompLauncherCGameInfo {
+      * console whose runtime cannot snapshot-and-restore a frame keeps
+      * exactly today's settings surface. Appended for ABI stability. */
+     int has_run_ahead;
++
++    /* Optional "Settings" button on the Shader row (has_shader). While its
++     * popup is open the launcher calls this every frame INSIDE its own Dear
++     * ImGui frame, so the host may draw ImGui widgets for the selected preset
++     * (shader_path, never empty). NULL => no button. Appended for ABI
++     * stability. */
++    void (*draw_shader_settings)(void* ctx, const char* shader_path);
++    void* shader_settings_ctx;
+ } RecompLauncherCGameInfo;
+ 
+ /* recomp_launcher_run_window return codes */

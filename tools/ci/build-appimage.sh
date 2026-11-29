@@ -79,15 +79,17 @@ if [ ! -f snesrecomp/runner/runner.cmake ] || [ ! -f recomp-ui/recomp_ui.cmake ]
   git submodule update --init --recursive
 fi
 
-# Local fixes to the pinned engine (see tools/patches/README.md).
-for p in tools/patches/snesrecomp-*.patch; do
-  [ -f "$p" ] || continue
-  if git -C snesrecomp apply --reverse --check "$ROOT/$p" 2>/dev/null; then
-    echo "patch already applied: $p"
-  else
-    echo "applying $p"
-    git -C snesrecomp apply "$ROOT/$p"
-  fi
+# Local fixes to the pinned submodules (see tools/patches/README.md).
+for sub in snesrecomp recomp-ui; do
+  for p in tools/patches/"$sub"-*.patch; do
+    [ -f "$p" ] || continue
+    if git -C "$sub" apply --reverse --check "$ROOT/$p" 2>/dev/null; then
+      echo "patch already applied: $p"
+    else
+      echo "applying $p"
+      git -C "$sub" apply "$ROOT/$p"
+    fi
+  done
 done
 
 # Stage the ROM for regeneration only. regen verifies its SHA-256.

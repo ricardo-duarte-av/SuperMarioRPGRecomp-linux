@@ -1,0 +1,151 @@
+diff --git a/runner/src/desktop/glsl_shader.c b/runner/src/desktop/glsl_shader.c
+index 54f24643..7d28511b 100644
+--- a/runner/src/desktop/glsl_shader.c
++++ b/runner/src/desktop/glsl_shader.c
+@@ -178,8 +178,9 @@ static bool GlslShader_ReadPresetFile(GlslShader *gs, const char *filename) {
+       pass->float_framebuffer = ParseBool(value, NULL);
+     else if ((pass = ParseConfigKeyPass(gs, line, "srgb_framebuffer")) != NULL)
+       pass->srgb_framebuffer = ParseBool(value, NULL);
+-    else if ((pass = ParseConfigKeyPass(gs, line, "alias")) != NULL)
+-      ;
++    else if ((pass = ParseConfigKeyPass(gs, line, "alias")) != NULL) {
++      if (*value) StrSet(&pass->alias, value);
++    }
+     else if (strcmp(line, "textures") == 0 && gs->first_texture == NULL)
+       ParseTextures(gs, value);
+     else if (strcmp(line, "parameters") == 0)
+@@ -231,21 +232,49 @@ static bool GlslPass_Compile(GlslPass *p, uint type, const uint8 *data, size_t s
+   GLint compile_status = 0;
+   size_t skip = 0;
+ 
+-  if (size < 8 || memcmp(data, "#version", 8) != 0) {
+-    strings[0] = "#version 330\n";
+-    lengths[0] = sizeof("#version 330\n") - 1;
+-  } else {
++  /* #version must come first, but many presets open with a licence comment.
++   * Like RetroArch, hoist a later #version line to the top and blank it out
++   * where it stood; with none, default to 330. */
++  uint8 *hoisted = NULL;
++  const uint8 *version_at = NULL;
++  for (size_t i = 0; i + 8 <= size; i++) {
++    if ((i == 0 || data[i - 1] == '\n') && memcmp(data + i, "#version", 8) == 0) {
++      version_at = data + i;
++      break;
++    }
++  }
++  if (version_at == data) {
+     while (skip < size && data[skip++] != '\n') {}
+     strings[0] = (char*)data;
+     lengths[0] = (int)skip;
++  } else if (version_at && (hoisted = (uint8 *)malloc(size)) != NULL) {
++    memcpy(hoisted, data, size);
++    size_t at = (size_t)(version_at - data), end = at;
++    while (end < size && data[end] != '\n') end++;
++    strings[0] = (char *)version_at;
++    lengths[0] = (int)(end - at);
++    memset(hoisted + at, ' ', end - at);
++    data = hoisted;
++  } else {
++    strings[0] = "#version 330\n";
++    lengths[0] = sizeof("#version 330\n") - 1;
++  }
++  /* A hoisted #version line has no newline of its own. */
++  static const char kVertexPrefixNl[] =   "\n#define VERTEX\n#define PARAMETER_UNIFORM\n";
++  static const char kFragmentPrefixNl[] = "\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n";
++  if (hoisted) {
++    strings[1] = (type == GL_VERTEX_SHADER) ? (char*)kVertexPrefixNl : kFragmentPrefixNl;
++    lengths[1] = (type == GL_VERTEX_SHADER) ? sizeof(kVertexPrefixNl) - 1 : sizeof(kFragmentPrefixNl) - 1;
++  } else {
++    strings[1] = (type == GL_VERTEX_SHADER) ? (char*)kVertexPrefix : kFragmentPrefix;
++    lengths[1] = (type == GL_VERTEX_SHADER) ? sizeof(kVertexPrefix) - 1 : sizeof(kFragmentPrefix) - 1;
+   }
+-  strings[1] = (type == GL_VERTEX_SHADER) ? (char*)kVertexPrefix : kFragmentPrefix;
+-  lengths[1] = (type == GL_VERTEX_SHADER) ? sizeof(kVertexPrefix) - 1 : sizeof(kFragmentPrefix) - 1;
+   strings[2] = (GLchar *)data + skip;
+   lengths[2] = (int)(size - skip);
+   uint shader = glCreateShader(type);
+   glShaderSource(shader, 3, strings, lengths);
+   glCompileShader(shader);
++  free(hoisted);
+   glGetShaderiv(shader, GL_COMPILE_STATUS, &compile_status);
+   buffer[0] = 0;
+   glGetShaderInfoLog(shader, sizeof(buffer), NULL, buffer);
+@@ -261,8 +290,14 @@ static bool GlslPass_Compile(GlslPass *p, uint type, const uint8 *data, size_t s
+ }
+ 
+ static void GlslTextureUniform_Read(uint program, const char *prefix, int i, GlslTextureUniform *result) {
+-  char buf[40];
+-  char *e = &buf[snprintf(buf, sizeof(buf), i >= 0 ? "%s%u" : "%s", prefix, i)];
++  /* Room for a preset's aliasN name plus the longest suffix. */
++  char buf[160];
++  int n = snprintf(buf, sizeof(buf) - 12, i >= 0 ? "%s%u" : "%s", prefix, i);
++  if (n < 0 || n >= (int)sizeof(buf) - 12) {
++    result->Texture = result->InputSize = result->TextureSize = result->TexCoord = -1;
++    return;
++  }
++  char *e = &buf[n];
+   memcpy(e, "Texture", 8);
+   result->Texture = glGetUniformLocation(program, buf);
+   memcpy(e, "InputSize", 10);
+@@ -303,9 +338,15 @@ static void GlslShader_GetUniforms(GlslShader *gs) {
+       if (p->unif.Prev[j].Texture >= 0)
+         gs->max_prev_frame = j + 1;
+     }
+-    for (int j = 0; j < gs->n_pass; j++) {
++    for (int j = 0; j < gs->n_pass; j++)
+       GlslTextureUniform_Read(program, "Pass", j, &p->unif.Pass[j]);
++    for (int j = 0; j <= gs->n_pass; j++)
+       GlslTextureUniform_Read(program, "PassPrev", j, &p->unif.PassPrev[j]);
++    for (int j = 1; j < pass_idx; j++) {
++      p->unif.Alias[j].Texture = p->unif.Alias[j].InputSize = -1;
++      p->unif.Alias[j].TextureSize = p->unif.Alias[j].TexCoord = -1;
++      if (gs->pass[j].alias)
++        GlslTextureUniform_Read(program, gs->pass[j].alias, -1, &p->unif.Alias[j]);
+     }
+     GlslTexture *t = gs->first_texture;
+     for (int j = 0; t != NULL; t = t->next, j++)
+@@ -456,6 +497,7 @@ void GlslShader_Destroy(GlslShader *gs) {
+     glDeleteTextures(1, &p->gl_texture);
+     glDeleteFramebuffers(1, &p->gl_fbo);
+     free(p->filename);
++    free(p->alias);
+   }
+   free(gs->pass);
+   GlslTexture *t;
+@@ -548,8 +590,12 @@ static void GlslShader_SetShaderVars(GlslShader *gs, RenderCtx *ctx, int pass) {
+   for (int i = 1; i < pass; i++)
+     RenderCtx_SetGlslTextureUniform(ctx, &p->unif.Pass[i], gs->pass[i].width, gs->pass[i].height, gs->pass[i].gl_texture);
+   // PassPrevX uniforms
+-  for (int i = 1; i < pass; i++)
++  for (int i = 0; i < pass; i++)
+     RenderCtx_SetGlslTextureUniform(ctx, &p->unif.PassPrev[pass - i], gs->pass[i].width, gs->pass[i].height, gs->pass[i].gl_texture);
++  // <alias>X uniforms
++  for (int i = 1; i < pass; i++)
++    if (gs->pass[i].alias)
++      RenderCtx_SetGlslTextureUniform(ctx, &p->unif.Alias[i], gs->pass[i].width, gs->pass[i].height, gs->pass[i].gl_texture);
+   // #parameter uniforms
+   for (GlslParam *pa = gs->first_param; pa != NULL; pa = pa->next)
+     if (pa->uniform[pass] >= 0)
+diff --git a/runner/src/desktop/glsl_shader.h b/runner/src/desktop/glsl_shader.h
+index f4adb2fb..24efaec6 100644
+--- a/runner/src/desktop/glsl_shader.h
++++ b/runner/src/desktop/glsl_shader.h
+@@ -35,12 +35,17 @@ typedef struct GlslUniforms {
+   GlslTextureUniform Orig;
+   GlslTextureUniform Prev[7];
+   GlslTextureUniform Pass[kGlslMaxPasses];
+-  GlslTextureUniform PassPrev[kGlslMaxPasses];
++  /* PassPrevN: N passes back; PassPrev<pass> is the original input. */
++  GlslTextureUniform PassPrev[kGlslMaxPasses + 1];
++  /* <alias>Texture/InputSize/TextureSize/TexCoord of an earlier pass that
++   * names itself with aliasN; indexed like Pass[] (1 = first pass). */
++  GlslTextureUniform Alias[kGlslMaxPasses + 1];
+   int Texture[kGlslMaxTextures];
+ } GlslUniforms;
+ 
+ typedef struct GlslPass {
+   char *filename;
++  char *alias;
+   uint8 scale_type_x, scale_type_y;
+   bool float_framebuffer;
+   bool srgb_framebuffer;
