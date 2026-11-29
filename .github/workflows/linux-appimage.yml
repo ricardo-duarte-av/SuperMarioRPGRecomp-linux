@@ -28,7 +28,7 @@ jobs:
   appimage:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 0
@@ -60,7 +60,7 @@ jobs:
             echo "::error::No ROM source configured. Set the SMRPG_ROM_URL secret (or SMRPG_ROM_PASSPHRASE + smrpg.sfc.gpg)."
             exit 1
           fi
-          expected="$(sed -n 's/^expected_sha256 = //p' rom_identity.txt)"
+          expected="$(tr -d '\r' < rom_identity.txt | sed -n 's/^expected_sha256 = //p')"
           actual="$(sha256sum smrpg.sfc | cut -d' ' -f1)"
           [ "$actual" = "$expected" ] || { echo "::error::ROM SHA-256 mismatch ($actual)"; exit 1; }
           echo "ROM verified."
@@ -110,7 +110,7 @@ jobs:
           notes="Linux x86_64 AppImage built from ${GITHUB_SHA::7} (v$VERSION).
 
           The ROM is **not** included. On first launch pick your own legally dumped
-          US \`smrpg.sfc\` (SHA-256 \`$(sed -n 's/^expected_sha256 = //p' rom_identity.txt)\`),
+          US \`smrpg.sfc\` (SHA-256 \`$(tr -d '\r' < rom_identity.txt | sed -n 's/^expected_sha256 = //p')\`),
           or place it next to the .AppImage. State (rom.cfg, keybinds.ini, saves/)
           lives next to the .AppImage.
 
